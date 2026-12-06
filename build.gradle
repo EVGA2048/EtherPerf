@@ -1,0 +1,29 @@
+plugins {
+    id 'java-library'
+    id 'net.neoforged.moddev' version '2.0.107'
+}
+
+version = '1.9.9'
+group = 'com.etherstories'
+
+base {
+    archivesName = 'etherperf'
+}
+
+java.toolchain.languageVersion = JavaLanguageVersion.of(21)
+
+neoForge {
+    version = project.neo_version
+    mods {
+        voxy_quiet {
+            sourceSet(sourceSets.main)
+        }
+    }
+}
+
+dependencies {
+    // 仅编译期引用模组类，运行期由模组包提供。
+    compileOnly files('libs/Immersive Vehicles-1.21.1-24.0.0-optfix2.jar')
+    compileOnly files('libs/sable.jar')
+    compileOnly files('libs/sable-companion.jar')
+}

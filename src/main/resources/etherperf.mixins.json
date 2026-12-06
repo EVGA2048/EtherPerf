@@ -1,0 +1,21 @@
+{
+  "required": false,
+  "minVersion": "0.8",
+  "package": "com.etherstories.etherperf.mixin",
+  "compatibilityLevel": "JAVA_21",
+  "client": [
+    "CameraFeedRenderMixin",
+    "McefChecksumSkipMixin",
+    "MtsRenderCullMixin",
+    "MtsHybridRenderModeMixin",
+    "MtsDismountFixMixin",
+    "MtsTextCullMixin",
+    "MtsInstrumentCullMixin",
+    "WakesSableCullMixin",
+    "MtsTickCullMixin",
+    "XaeroMapThrottleMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

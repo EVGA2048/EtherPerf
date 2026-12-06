@@ -1,0 +1,455 @@
+package com.etherstories.etherperf;
+
+import com.mojang.brigadier.arguments.IntegerArgumentType;
+import net.minecraft.client.Minecraft;
+import net.minecraft.commands.Commands;
+import net.minecraft.network.chat.Component;
+import net.neoforged.api.distmarker.Dist;
+import net.neoforged.bus.api.IEventBus;
+import net.neoforged.fml.ModList;
+import net.neoforged.fml.common.Mod;
+import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
+import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
+import net.neoforged.neoforge.common.NeoForge;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
+import org.apache.logging.log4j.core.config.Configurator;
+import org.lwjgl.opengl.ARBDebugOutput;
+import org.lwjgl.opengl.GL;
+import org.lwjgl.opengl.GL11;
+import org.lwjgl.opengl.KHRDebug;
+
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.Properties;
+
+/**
+ * ES2 客户端性能修补合集（原名 voxy-quiet）：
+ * 1. Voxy 对每个“从未添加过”的 section 卸载都会 WARN 一次，靠近 Sable 物理结构时每秒上百条，
+ *    NeoForge 的 log4j 会把每条同步写进 latest.log 和 debug.log。
+ * 2. Air Wars 的摄像头监视器画面由 Veil 透视管线整帧重绘，JFR 显示占渲染线程约 28%，
+ *    并且每次重绘触发多条 GL_INVALID_OPERATION，GlDebug 逐条同步写日志。
+ * 3. MTS 车辆的 clientTrackingRange 是 512 区块，且渲染入口没有距离/视锥裁剪。
+ * 4. Wakes 的 Sable 兼容层每个 tick 扫描子维度包围盒找水面，大船会让分配速率爆表。
+ *
+ * <p>默认关闭监视器实时画面（保留最后一帧）。各项均可在 config/etherperf.properties
+ * 或游戏内命令中调整；GL 调试输出也一并关闭，真正的错误日志不受影响。
+ */
+@Mod(value = EtherPerf.MODID, dist = Dist.CLIENT)
+public final class EtherPerf {
+    public static final String MODID = "etherperf";
+
+    private static final Logger LOG = LogManager.getLogger(MODID);
+    private static final String CONFIG_NAME = "etherperf.properties";
+
+    private static volatile boolean cameraFeedsEnabled = true;
+    /** MTS 车辆/部件的渲染距离（方块），0 = 不裁剪。 */
+    private static volatile int mtsRenderDistanceBlocks = 192;
+    /** MTS 实体 tick 距离（方块），0 = 不裁剪。远端车辆只会失去本地物理模拟，位置仍由服务端同步。 */
+    private static volatile int mtsTickDistanceBlocks = 256;
+    /** Wakes 只对距离玩家这么近的 Sable 子维度计算尾迹，0 = 不裁剪。 */
+    private static volatile int wakesSubLevelDistanceBlocks = 128;
+    /** MTS 仪表盘/车体 3D 文字在超过这个距离后不再绘制（它们对光影管线特别贵），0 = 不裁剪。 */
+    private static volatile int mtsDetailDistanceBlocks = 32;
+    /** 是否让 MTS 参与 Iris 的 shadow pass。实测机场 28% 的帧时间花在这里，默认关。 */
+    private static volatile boolean mtsShadowPassEnabled = false;
+    /**
+     * MTS renderingMode=2 会每帧重建所有顶点，大飞机模型会因此吃满 CPU。
+     * 顶点缓冲达到这个 float 数（约等于顶点数×8）的网格改用渲染模式 1 的缓存路径；
+     * 0 = 关闭混合，全部按 renderingMode 走。
+     */
+    private static volatile int mtsHybridCachedFloats = 1_000_000;
+
+    private static volatile int mtsMaxMeshFloats;
+    private static volatile long mtsMeshCount;
+
+    public static void noteMtsMeshSize(int floats) {
+        if (floats > mtsMaxMeshFloats) {
+            mtsMaxMeshFloats = floats;
+        }
+        mtsMeshCount++;
+    }
+
+    public static String mtsStatsAndReset() {
+        String out = "meshRenders=" + mtsMeshCount + ", maxMeshFloats=" + mtsMaxMeshFloats;
+        mtsMaxMeshFloats = 0;
+        mtsMeshCount = 0;
+        return out;
+    }
+    /** Xaero 世界地图的渲染线程更新间隔（帧），1 = 每帧。 */
+    private static volatile int xaeroMapInterval = 4;
+
+    public EtherPerf(IEventBus modBus) {
+        loadConfig();
+        NeoForge.EVENT_BUS.addListener(EtherPerf::onRegisterClientCommands);
+        modBus.addListener(this::onClientSetup);
+    }
+
+    public static boolean cameraFeedsEnabled() {
+        return cameraFeedsEnabled;
+    }
+
+    public static int mtsRenderDistanceBlocks() {
+        return mtsRenderDistanceBlocks;
+    }
+
+    public static int mtsTickDistanceBlocks() {
+        return mtsTickDistanceBlocks;
+    }
+
+    public static int wakesSubLevelDistanceBlocks() {
+        return wakesSubLevelDistanceBlocks;
+    }
+
+    public static int mtsDetailDistanceBlocks() {
+        return mtsDetailDistanceBlocks;
+    }
+
+    public static boolean mtsShadowPassEnabled() {
+        return mtsShadowPassEnabled;
+    }
+
+    public static int mtsHybridCachedFloats() {
+        return mtsHybridCachedFloats;
+    }
+
+    private static volatile int irisState = -1; // -1 未探测, 0 无 Iris, 1 可用
+    private static Object irisApiInstance;
+    private static java.lang.reflect.Method irisShadowPassMethod;
+
+    /** 反射调用 Iris API，避免把 Iris 变成硬依赖。 */
+    public static boolean isRenderingShadowPass() {
+        try {
+            if (irisState == 0) {
+                return false;
+            }
+            if (irisState == -1) {
+                synchronized (EtherPerf.class) {
+                    if (irisState == -1) {
+                        Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+                        irisApiInstance = api.getMethod("getInstance").invoke(null);
+                        irisShadowPassMethod = api.getMethod("isRenderingShadowPass");
+                        irisState = 1;
+                    }
+                }
+            }
+            return Boolean.TRUE.equals(irisShadowPassMethod.invoke(irisApiInstance));
+        } catch (Throwable t) {
+            irisState = 0;
+            return false;
+        }
+    }
+
+    /**
+     * MCEF 启动时会无条件下载校验文件，镜像站抽风就会卡在 0%。本地 CEF 解压完整时无需联网。
+     */
+    public static boolean mcefLibrariesPresent() {
+        try {
+            String root = System.getProperty("mcef.libraries.path");
+            if (root == null) {
+                return false;
+            }
+            Path dir = Path.of(root, "windows_amd64");
+            return Files.isRegularFile(dir.resolve("libcef.dll"))
+                    && Files.isRegularFile(dir.resolve("jcef.dll"));
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    public static int xaeroMapInterval() {
+        return xaeroMapInterval;
+    }
+
+    private void onClientSetup(FMLClientSetupEvent event) {
+        quietVoxy();
+        // GL 调用必须在渲染线程上执行。
+        event.enqueueWork(EtherPerf::disableGlDebugOutput);
+    }
+
+    private static void quietVoxy() {
+        if (!ModList.get().isLoaded("voxy")) {
+            return;
+        }
+        try {
+            Class<?> voxyLogger = Class.forName("me.cortex.voxy.common.Logger");
+            // 关闭递归取类名的栈回溯，信息量不大但每条日志都要 new Throwable。
+            voxyLogger.getField("INSERT_CLASS").setBoolean(null, false);
+            voxyLogger.getField("SHUTUP").setBoolean(null, true);
+            LOG.info("Voxy warning flood suppressed");
+        } catch (Throwable t) {
+            LOG.warn("Could not quiet Voxy logging", t);
+        }
+    }
+
+    private static void disableGlDebugOutput() {
+        try {
+            // 即使还有别处重新打开调试回调，INFO 级别的 GlDebug 也不会再落盘。
+            Configurator.setLevel("com.mojang.blaze3d.platform.GlDebug", Level.WARN);
+        } catch (Throwable t) {
+            LOG.warn("Could not raise GlDebug log level", t);
+        }
+        try {
+            if (GL.getCapabilities().GL_KHR_debug) {
+                KHRDebug.glDebugMessageCallback(null, 0L);
+                GL11.glDisable(KHRDebug.GL_DEBUG_OUTPUT);
+            }
+            if (GL.getCapabilities().GL_ARB_debug_output) {
+                // ARB 扩展没有全局开关，注销回调即可停止输出。
+                ARBDebugOutput.glDebugMessageCallbackARB(null, 0L);
+            }
+            LOG.info("OpenGL debug output disabled");
+        } catch (Throwable t) {
+            LOG.warn("Could not disable OpenGL debug output", t);
+        }
+    }
+
+    private static void onRegisterClientCommands(RegisterClientCommandsEvent event) {
+        event.getDispatcher().register(Commands.literal("etherperf")
+                .executes(ctx -> printStatus())
+                .then(Commands.literal("status").executes(ctx -> printStatus()))
+                .then(Commands.literal("feedrender")
+                        .executes(ctx -> {
+                            message("feedrender = " + (cameraFeedsEnabled ? "on" : "off"));
+                            return 1;
+                        })
+                        .then(Commands.literal("on").executes(ctx -> setCameraFeeds(true)))
+                        .then(Commands.literal("off").executes(ctx -> setCameraFeeds(false)))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("feedrender = " + (cameraFeedsEnabled ? "on" : "off"));
+                            return 1;
+                        })))
+                .then(Commands.literal("mtscull")
+                        .then(Commands.argument("blocks", IntegerArgumentType.integer(0, 1024))
+                                .executes(ctx -> {
+                                    mtsRenderDistanceBlocks = IntegerArgumentType.getInteger(ctx, "blocks");
+                                    saveConfig();
+                                    message("mtscull = " + mtsRenderDistanceBlocks + " blocks");
+                                    return 1;
+                                }))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtscull = " + mtsRenderDistanceBlocks + " blocks");
+                            return 1;
+                        })))
+                .then(Commands.literal("mtstick")
+                        .then(Commands.argument("blocks", IntegerArgumentType.integer(0, 1024))
+                                .executes(ctx -> {
+                                    mtsTickDistanceBlocks = IntegerArgumentType.getInteger(ctx, "blocks");
+                                    saveConfig();
+                                    message("mtstick = " + mtsTickDistanceBlocks + " blocks");
+                                    return 1;
+                                }))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtstick = " + mtsTickDistanceBlocks + " blocks");
+                            return 1;
+                        })))
+                .then(Commands.literal("wakescull")
+                        .then(Commands.argument("blocks", IntegerArgumentType.integer(0, 1024))
+                                .executes(ctx -> {
+                                    wakesSubLevelDistanceBlocks = IntegerArgumentType.getInteger(ctx, "blocks");
+                                    saveConfig();
+                                    message("wakescull = " + wakesSubLevelDistanceBlocks + " blocks");
+                                    return 1;
+                                }))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("wakescull = " + wakesSubLevelDistanceBlocks + " blocks");
+                            return 1;
+                        })))
+                .then(Commands.literal("mtsdetail")
+                        .then(Commands.argument("blocks", IntegerArgumentType.integer(0, 1024))
+                                .executes(ctx -> {
+                                    mtsDetailDistanceBlocks = IntegerArgumentType.getInteger(ctx, "blocks");
+                                    saveConfig();
+                                    message("mtsdetail = " + mtsDetailDistanceBlocks + " blocks");
+                                    return 1;
+                                }))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtsdetail = " + mtsDetailDistanceBlocks + " blocks");
+                            return 1;
+                        })))
+                .then(Commands.literal("mtsshadow")
+                        .then(Commands.literal("on").executes(ctx -> setMtsShadowPass(true)))
+                        .then(Commands.literal("off").executes(ctx -> setMtsShadowPass(false)))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtsshadow = " + (mtsShadowPassEnabled ? "on" : "off"));
+                            return 1;
+                        })))
+                .then(Commands.literal("mtshybrid")
+                        .then(Commands.argument("floats", IntegerArgumentType.integer(0, 10_000_000))
+                                .executes(ctx -> {
+                                    mtsHybridCachedFloats = IntegerArgumentType.getInteger(ctx, "floats");
+                                    saveConfig();
+                                    message("mtshybrid = " + mtsHybridCachedFloats + " floats");
+                                    return 1;
+                                }))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtshybrid = " + mtsHybridCachedFloats + " floats");
+                            return 1;
+                        })))
+                .then(Commands.literal("mtsstats").executes(ctx -> {
+                    message(mtsStatsAndReset());
+                    return 1;
+                }))
+                .then(Commands.literal("mtsmode")
+                        .then(Commands.argument("mode", IntegerArgumentType.integer(0, 2))
+                                .executes(ctx -> setMtsMode(IntegerArgumentType.getInteger(ctx, "mode"))))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtsmode = " + readMtsRenderingMode());
+                            return 1;
+                        })))
+                .then(Commands.literal("xaeromap")
+                        .then(Commands.argument("frames", IntegerArgumentType.integer(1, 60))
+                                .executes(ctx -> {
+                                    xaeroMapInterval = IntegerArgumentType.getInteger(ctx, "frames");
+                                    saveConfig();
+                                    message("xaeromap interval = " + xaeroMapInterval + " frames");
+                                    return 1;
+                                }))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("xaeromap interval = " + xaeroMapInterval + " frames");
+                            return 1;
+                        }))));
+    }
+
+    private static int printStatus() {
+        message("feedrender=" + (cameraFeedsEnabled ? "on" : "off")
+                + ", mtscull=" + mtsRenderDistanceBlocks
+                + ", mtstick=" + mtsTickDistanceBlocks
+                + ", wakescull=" + wakesSubLevelDistanceBlocks
+                + ", mtsdetail=" + mtsDetailDistanceBlocks
+                + ", mtsshadow=" + (mtsShadowPassEnabled ? "on" : "off")
+                + ", mtshybrid=" + mtsHybridCachedFloats
+                + ", xaeromap=" + xaeroMapInterval);
+        return 1;
+    }
+
+    private static int setCameraFeeds(boolean enabled) {
+        cameraFeedsEnabled = enabled;
+        saveConfig();
+        message("feedrender = " + (enabled ? "on" : "off"));
+        return 1;
+    }
+
+    private static int setMtsShadowPass(boolean enabled) {
+        mtsShadowPassEnabled = enabled;
+        saveConfig();
+        message("mtsshadow = " + (enabled ? "on" : "off"));
+        return 1;
+    }
+
+    /**
+     * 直接改 MTS 的 renderingMode：1 = 缓存 VertexBuffer（车多时好），2 = MultiBufferSource 合批（车少时好）。
+     * 只改内存里的配置值，重启后以 mtsconfigclient.json 为准。
+     */
+    public static boolean setMtsRenderingMode(int mode) {
+        try {
+            Class<?> configSystem = Class.forName("minecrafttransportsimulator.systems.ConfigSystem");
+            Object client = configSystem.getField("client").get(null);
+            Object settings = client.getClass().getField("renderingSettings").get(client);
+            Object entry = settings.getClass().getField("renderingMode").get(settings);
+            entry.getClass().getField("value").set(entry, mode);
+            return true;
+        } catch (Throwable t) {
+            LOG.warn("Could not set MTS renderingMode to {}", mode, t);
+            return false;
+        }
+    }
+
+    private static int readMtsRenderingMode() {
+        try {
+            Class<?> configSystem = Class.forName("minecrafttransportsimulator.systems.ConfigSystem");
+            Object client = configSystem.getField("client").get(null);
+            Object settings = client.getClass().getField("renderingSettings").get(client);
+            Object entry = settings.getClass().getField("renderingMode").get(settings);
+            return ((Number) entry.getClass().getField("value").get(entry)).intValue();
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    private static int setMtsMode(int mode) {
+        if (setMtsRenderingMode(mode)) {
+            message("mtsmode = " + mode);
+        } else {
+            message("mtsmode 修改失败，请看日志");
+        }
+        return 1;
+    }
+
+    private static void message(String text) {
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.player != null) {
+            mc.player.displayClientMessage(Component.literal("[etherperf] " + text), false);
+        }
+        LOG.info(text);
+    }
+
+    private static void loadConfig() {
+        Properties props = new Properties();
+        Path path = FMLPaths.CONFIGDIR.get().resolve(CONFIG_NAME);
+        try {
+            if (Files.exists(path)) {
+                try (InputStream in = Files.newInputStream(path)) {
+                    props.load(in);
+                }
+            }
+            cameraFeedsEnabled = Boolean.parseBoolean(props.getProperty("cameraFeedsEnabled", "true"));
+            try {
+                mtsRenderDistanceBlocks = Integer.parseInt(props.getProperty("mtsRenderDistanceBlocks", "192"));
+            } catch (NumberFormatException ignored) {
+                mtsRenderDistanceBlocks = 192;
+            }
+            try {
+                mtsTickDistanceBlocks = Integer.parseInt(props.getProperty("mtsTickDistanceBlocks", "256"));
+            } catch (NumberFormatException ignored) {
+                mtsTickDistanceBlocks = 256;
+            }
+            try {
+                wakesSubLevelDistanceBlocks = Integer.parseInt(props.getProperty("wakesSubLevelDistanceBlocks", "128"));
+            } catch (NumberFormatException ignored) {
+                wakesSubLevelDistanceBlocks = 128;
+            }
+            try {
+                mtsDetailDistanceBlocks = Integer.parseInt(props.getProperty("mtsDetailDistanceBlocks", "32"));
+            } catch (NumberFormatException ignored) {
+                mtsDetailDistanceBlocks = 32;
+            }
+            mtsShadowPassEnabled = Boolean.parseBoolean(props.getProperty("mtsShadowPassEnabled", "false"));
+            try {
+                mtsHybridCachedFloats = Integer.parseInt(props.getProperty("mtsHybridCachedFloats", "65536"));
+            } catch (NumberFormatException ignored) {
+                mtsHybridCachedFloats = 65536;
+            }
+            try {
+                xaeroMapInterval = Integer.parseInt(props.getProperty("xaeroMapInterval", "4"));
+            } catch (NumberFormatException ignored) {
+                xaeroMapInterval = 4;
+            }
+        } catch (Throwable t) {
+            LOG.warn("Could not read {}; using defaults", CONFIG_NAME, t);
+        }
+        LOG.info("camera feeds enabled = {}", cameraFeedsEnabled);
+    }
+
+    private static void saveConfig() {
+        Properties props = new Properties();
+        props.setProperty("cameraFeedsEnabled", Boolean.toString(cameraFeedsEnabled));
+        props.setProperty("mtsRenderDistanceBlocks", Integer.toString(mtsRenderDistanceBlocks));
+        props.setProperty("mtsTickDistanceBlocks", Integer.toString(mtsTickDistanceBlocks));
+        props.setProperty("wakesSubLevelDistanceBlocks", Integer.toString(wakesSubLevelDistanceBlocks));
+        props.setProperty("mtsDetailDistanceBlocks", Integer.toString(mtsDetailDistanceBlocks));
+        props.setProperty("mtsShadowPassEnabled", Boolean.toString(mtsShadowPassEnabled));
+        props.setProperty("mtsHybridCachedFloats", Integer.toString(mtsHybridCachedFloats));
+        props.setProperty("xaeroMapInterval", Integer.toString(xaeroMapInterval));
+        Path path = FMLPaths.CONFIGDIR.get().resolve(CONFIG_NAME);
+        try (OutputStream out = Files.newOutputStream(path)) {
+            props.store(out, "etherperf: set cameraFeedsEnabled=false to skip Air Wars monitor feed rendering");
+        } catch (Throwable t) {
+            LOG.warn("Could not write {}", CONFIG_NAME, t);
+        }
+    }
+}
