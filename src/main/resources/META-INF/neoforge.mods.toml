@@ -4,7 +4,7 @@ license="MIT"
 
 [[mods]]
 modId="etherperf"
-version="1.9.14"
+version="1.9.20"
 displayName="EtherPerf"
 description='''
 Client-side performance fixes for the ES2 pack: silences Voxy's per-frame warning flood,

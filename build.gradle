@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.107'
 }
 
-version = '1.9.14'
+version = '1.9.20'
 group = 'com.etherstories'
 
 base {

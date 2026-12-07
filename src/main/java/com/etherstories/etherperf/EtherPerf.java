@@ -54,6 +54,12 @@ public final class EtherPerf {
     private static volatile boolean cameraFeedFaulted;
     /** MTS 车辆/部件的渲染距离（方块），0 = 不裁剪。 */
     private static volatile int mtsRenderDistanceBlocks = 192;
+    /** 超过这个距离后跳过顶点数很少的小部件（0 = 关闭 LOD）。 */
+    private static volatile int mtsSmallPartDistanceBlocks = 48;
+    /** 小部件阈值：顶点浮点数少于这个值视为“细节件”（200 float ≈ 25 顶点）。 */
+    private static volatile int mtsSmallPartFloats = 200;
+    /** 当前正在渲染的 MTS master entity，供 renderVertices 计算距离。仅渲染线程。 */
+    private static final ThreadLocal<Object> CURRENT_MTS_ENTITY = new ThreadLocal<>();
     /** MTS 实体 tick 距离（方块），0 = 不裁剪。远端车辆只会失去本地物理模拟，位置仍由服务端同步。 */
     private static volatile int mtsTickDistanceBlocks = 256;
     /** Wakes 只对距离玩家这么近的 Sable 子维度计算尾迹，0 = 不裁剪。 */
@@ -68,6 +74,8 @@ public final class EtherPerf {
      * 0 = 关闭混合，全部按 renderingMode 走。
      */
     private static volatile int mtsHybridCachedFloats = 1_000_000;
+    /** 是否对 MTS 车辆做视线遮挡裁剪（墙后/仓库里的车不再绘制）。 */
+    private static volatile boolean mtsOcclusionCulling = true;
 
     private static volatile int mtsMaxMeshFloats;
     private static volatile long mtsMeshCount;
@@ -89,6 +97,11 @@ public final class EtherPerf {
     private static volatile int xaeroMapInterval = 4;
     /** {@code /etherperf voxyreload} 的延迟执行计数，0 = 无排队。 */
     private static volatile int pendingVoxyReloadTicks;
+    /**
+     * Particle Rain 每 tick 对每颗雨滴重算风场（内部查 biome/chunk），雨天 2500 颗粒子时
+     * 占渲染线程约 20%。关闭后粒子只在生成时取一次风速，仍然会飘、会下落。
+     */
+    private static volatile boolean particleRainWindEnabled = false;
 
     public EtherPerf(IEventBus modBus) {
         loadConfig();
@@ -199,6 +212,26 @@ public final class EtherPerf {
         return mtsRenderDistanceBlocks;
     }
 
+    public static int mtsSmallPartDistanceBlocks() {
+        return mtsSmallPartDistanceBlocks;
+    }
+
+    public static int mtsSmallPartFloats() {
+        return mtsSmallPartFloats;
+    }
+
+    public static void setCurrentMtsEntity(Object entity) {
+        CURRENT_MTS_ENTITY.set(entity);
+    }
+
+    public static Object currentMtsEntity() {
+        return CURRENT_MTS_ENTITY.get();
+    }
+
+    public static void clearCurrentMtsEntity() {
+        CURRENT_MTS_ENTITY.remove();
+    }
+
     public static int mtsTickDistanceBlocks() {
         return mtsTickDistanceBlocks;
     }
@@ -219,31 +252,50 @@ public final class EtherPerf {
         return mtsHybridCachedFloats;
     }
 
+    public static boolean mtsOcclusionCulling() {
+        return mtsOcclusionCulling;
+    }
+
     private static volatile int irisState = -1; // -1 未探测, 0 无 Iris, 1 可用
     private static Object irisApiInstance;
     private static java.lang.reflect.Method irisShadowPassMethod;
 
-    /** 反射调用 Iris API，避免把 Iris 变成硬依赖。 */
+    private static volatile long shadowCheckNanos;
+    private static volatile boolean shadowCheckResult;
+
+    /**
+     * 反射调用 Iris API，避免把 Iris 变成硬依赖。结果缓存 1ms：MTS 每帧会对每个部件
+     * 调用一次这个判断（车多时几千次），不能每次都走反射。
+     */
     public static boolean isRenderingShadowPass() {
+        long now = System.nanoTime();
+        if (now - shadowCheckNanos < 1_000_000L) {
+            return shadowCheckResult;
+        }
+        boolean result;
         try {
             if (irisState == 0) {
-                return false;
-            }
-            if (irisState == -1) {
-                synchronized (EtherPerf.class) {
-                    if (irisState == -1) {
-                        Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
-                        irisApiInstance = api.getMethod("getInstance").invoke(null);
-                        irisShadowPassMethod = api.getMethod("isRenderingShadowPass");
-                        irisState = 1;
+                result = false;
+            } else {
+                if (irisState == -1) {
+                    synchronized (EtherPerf.class) {
+                        if (irisState == -1) {
+                            Class<?> api = Class.forName("net.irisshaders.iris.api.v0.IrisApi");
+                            irisApiInstance = api.getMethod("getInstance").invoke(null);
+                            irisShadowPassMethod = api.getMethod("isRenderingShadowPass");
+                            irisState = 1;
+                        }
                     }
                 }
+                result = Boolean.TRUE.equals(irisShadowPassMethod.invoke(irisApiInstance));
             }
-            return Boolean.TRUE.equals(irisShadowPassMethod.invoke(irisApiInstance));
         } catch (Throwable t) {
             irisState = 0;
-            return false;
+            result = false;
         }
+        shadowCheckResult = result;
+        shadowCheckNanos = now;
+        return result;
     }
 
     /**
@@ -288,6 +340,10 @@ public final class EtherPerf {
 
     public static int xaeroMapInterval() {
         return xaeroMapInterval;
+    }
+
+    public static boolean particleRainWindEnabled() {
+        return particleRainWindEnabled;
     }
 
     private void onClientSetup(FMLClientSetupEvent event) {
@@ -415,6 +471,13 @@ public final class EtherPerf {
                             message("mtshybrid = " + mtsHybridCachedFloats + " floats");
                             return 1;
                         })))
+                .then(Commands.literal("mtsocclusion")
+                        .then(Commands.literal("on").executes(ctx -> setMtsOcclusion(true)))
+                        .then(Commands.literal("off").executes(ctx -> setMtsOcclusion(false)))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("mtsocclusion = " + (mtsOcclusionCulling ? "on" : "off"));
+                            return 1;
+                        })))
                 .then(Commands.literal("mtsstats").executes(ctx -> {
                     message(mtsStatsAndReset());
                     return 1;
@@ -442,6 +505,13 @@ public final class EtherPerf {
                         .then(Commands.literal("status").executes(ctx -> {
                             message("xaeromap interval = " + xaeroMapInterval + " frames");
                             return 1;
+                        })))
+                .then(Commands.literal("particlerainwind")
+                        .then(Commands.literal("on").executes(ctx -> setParticleRainWind(true)))
+                        .then(Commands.literal("off").executes(ctx -> setParticleRainWind(false)))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("particlerainwind = " + (particleRainWindEnabled ? "on" : "off"));
+                            return 1;
                         }))));
     }
 
@@ -453,7 +523,24 @@ public final class EtherPerf {
                 + ", mtsdetail=" + mtsDetailDistanceBlocks
                 + ", mtsshadow=" + (mtsShadowPassEnabled ? "on" : "off")
                 + ", mtshybrid=" + mtsHybridCachedFloats
-                + ", xaeromap=" + xaeroMapInterval);
+                + ", mtsocclusion=" + (mtsOcclusionCulling ? "on" : "off")
+                + ", mtslod=" + mtsSmallPartDistanceBlocks + "/" + mtsSmallPartFloats
+                + ", xaeromap=" + xaeroMapInterval
+                + ", prwind=" + (particleRainWindEnabled ? "on" : "off"));
+        return 1;
+    }
+
+    private static int setMtsOcclusion(boolean enabled) {
+        mtsOcclusionCulling = enabled;
+        saveConfig();
+        message("mtsocclusion = " + (enabled ? "on" : "off"));
+        return 1;
+    }
+
+    private static int setParticleRainWind(boolean enabled) {
+        particleRainWindEnabled = enabled;
+        saveConfig();
+        message("particlerainwind = " + (enabled ? "on" : "off"));
         return 1;
     }
 
@@ -542,6 +629,17 @@ public final class EtherPerf {
                 mtsTickDistanceBlocks = 256;
             }
             try {
+                mtsSmallPartDistanceBlocks = Integer.parseInt(
+                        props.getProperty("mtsSmallPartDistanceBlocks", "48"));
+            } catch (NumberFormatException ignored) {
+                mtsSmallPartDistanceBlocks = 48;
+            }
+            try {
+                mtsSmallPartFloats = Integer.parseInt(props.getProperty("mtsSmallPartFloats", "200"));
+            } catch (NumberFormatException ignored) {
+                mtsSmallPartFloats = 200;
+            }
+            try {
                 wakesSubLevelDistanceBlocks = Integer.parseInt(props.getProperty("wakesSubLevelDistanceBlocks", "128"));
             } catch (NumberFormatException ignored) {
                 wakesSubLevelDistanceBlocks = 128;
@@ -562,6 +660,10 @@ public final class EtherPerf {
             } catch (NumberFormatException ignored) {
                 xaeroMapInterval = 4;
             }
+            particleRainWindEnabled = Boolean.parseBoolean(
+                    props.getProperty("particleRainWindEnabled", "false"));
+            mtsOcclusionCulling = Boolean.parseBoolean(
+                    props.getProperty("mtsOcclusionCulling", "true"));
         } catch (Throwable t) {
             LOG.warn("Could not read {}; using defaults", CONFIG_NAME, t);
         }
@@ -573,11 +675,15 @@ public final class EtherPerf {
         props.setProperty("cameraFeedsEnabled", Boolean.toString(cameraFeedsEnabled));
         props.setProperty("mtsRenderDistanceBlocks", Integer.toString(mtsRenderDistanceBlocks));
         props.setProperty("mtsTickDistanceBlocks", Integer.toString(mtsTickDistanceBlocks));
+        props.setProperty("mtsSmallPartDistanceBlocks", Integer.toString(mtsSmallPartDistanceBlocks));
+        props.setProperty("mtsSmallPartFloats", Integer.toString(mtsSmallPartFloats));
         props.setProperty("wakesSubLevelDistanceBlocks", Integer.toString(wakesSubLevelDistanceBlocks));
         props.setProperty("mtsDetailDistanceBlocks", Integer.toString(mtsDetailDistanceBlocks));
         props.setProperty("mtsShadowPassEnabled", Boolean.toString(mtsShadowPassEnabled));
         props.setProperty("mtsHybridCachedFloats", Integer.toString(mtsHybridCachedFloats));
         props.setProperty("xaeroMapInterval", Integer.toString(xaeroMapInterval));
+        props.setProperty("particleRainWindEnabled", Boolean.toString(particleRainWindEnabled));
+        props.setProperty("mtsOcclusionCulling", Boolean.toString(mtsOcclusionCulling));
         Path path = FMLPaths.CONFIGDIR.get().resolve(CONFIG_NAME);
         try (OutputStream out = Files.newOutputStream(path)) {
             props.store(out, "etherperf: set cameraFeedsEnabled=false to skip Air Wars monitor feed rendering");

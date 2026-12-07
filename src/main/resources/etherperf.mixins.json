@@ -14,12 +14,14 @@
     "SablePlotChunkDropFixMixin",
     "MtsRenderCullMixin",
     "MtsHybridRenderModeMixin",
+    "MtsPartLodMixin",
     "MtsDismountFixMixin",
     "MtsTextCullMixin",
     "MtsInstrumentCullMixin",
     "WakesSableCullMixin",
     "MtsTickCullMixin",
-    "XaeroMapThrottleMixin"
+    "XaeroMapThrottleMixin",
+    "ParticleRainWindMixin"
   ],
   "injectors": {
     "defaultRequire": 1
