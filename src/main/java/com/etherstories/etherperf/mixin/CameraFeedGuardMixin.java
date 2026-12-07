@@ -28,6 +28,8 @@ public abstract class CameraFeedGuardMixin {
             CameraFeedRenderer.render(texture, camera);
         } catch (Throwable failure) {
             EtherPerf.onCameraFeedFailure(failure);
+        } finally {
+            EtherPerf.restoreAfterCameraFeed();
         }
     }
 
@@ -39,6 +41,8 @@ public abstract class CameraFeedGuardMixin {
             CameraFeedRenderer.render(texture, drone);
         } catch (Throwable failure) {
             EtherPerf.onCameraFeedFailure(failure);
+        } finally {
+            EtherPerf.restoreAfterCameraFeed();
         }
     }
 }

@@ -1,5 +1,6 @@
 package com.etherstories.etherperf;
 
+import com.mojang.blaze3d.systems.RenderSystem;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
 import net.minecraft.client.Minecraft;
 import net.minecraft.commands.Commands;
@@ -10,6 +11,7 @@ import net.neoforged.fml.ModList;
 import net.neoforged.fml.common.Mod;
 import net.neoforged.fml.event.lifecycle.FMLClientSetupEvent;
 import net.neoforged.fml.loading.FMLPaths;
+import net.neoforged.neoforge.client.event.ClientTickEvent;
 import net.neoforged.neoforge.client.event.RegisterClientCommandsEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import org.apache.logging.log4j.Level;
@@ -85,11 +87,122 @@ public final class EtherPerf {
     }
     /** Xaero 世界地图的渲染线程更新间隔（帧），1 = 每帧。 */
     private static volatile int xaeroMapInterval = 4;
+    /** Iris 重载光影后是否自动重载 Voxy，修复 LOD 地形整片消失/HUD 变白。 */
+    private static volatile boolean reloadVoxyOnIrisReload = true;
+    private static volatile int pendingVoxyReloadTicks;
+    private static volatile long lastVoxyReloadNanos;
+    private static volatile String lastIrisState;
 
     public EtherPerf(IEventBus modBus) {
         loadConfig();
+        lastIrisState = readIrisState();
         NeoForge.EVENT_BUS.addListener(EtherPerf::onRegisterClientCommands);
+        NeoForge.EVENT_BUS.addListener(EtherPerf::onClientTick);
         modBus.addListener(this::onClientSetup);
+    }
+
+    /**
+     * Iris 重建光影管线后，Voxy 的 Iris 管线不会自动重建，远景 LOD 会消失、HUD 也可能
+     * 被 Voxy framebuffer 弄成纯白。这里排队 3 tick，等 Iris 完成后再走 Voxy 自己的
+     * {@code /voxy reload} 流程（shutdownInstance + createInstance + allChanged）。
+     */
+    public static void onIrisReload() {
+        if (!reloadVoxyOnIrisReload) {
+            return;
+        }
+        // 只有真正切换光影开关或换光影包时才需要重建 Voxy；进世界、F3+T、改画质
+        // 也会触发 Iris.reload，那些情况下重建 Voxy 只会制造卡顿甚至把 LOD 弄坏。
+        String state = readIrisState();
+        if (state == null || state.equals(lastIrisState)) {
+            return;
+        }
+        lastIrisState = state;
+        Minecraft mc = Minecraft.getInstance();
+        if (mc.level == null || mc.levelRenderer == null || !ModList.get().isLoaded("voxy")) {
+            return;
+        }
+        long now = System.nanoTime();
+        if (now - lastVoxyReloadNanos < 2_000_000_000L) {
+            return;
+        }
+        lastVoxyReloadNanos = now;
+        pendingVoxyReloadTicks = 3;
+        LOG.info("Iris 光影已重载，排队重建 Voxy 渲染器");
+    }
+
+    private static void onClientTick(ClientTickEvent.Post event) {
+        if (pendingVoxyReloadTicks <= 0) {
+            return;
+        }
+        if (--pendingVoxyReloadTicks == 0) {
+            reloadVoxyRenderer();
+        }
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean voxyReloading = new java.util.concurrent.atomic.AtomicBoolean();
+
+    private static void reloadVoxyRenderer() {
+        if (!voxyReloading.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            ClassLoader loader = Thread.currentThread().getContextClassLoader();
+            Class<?> common = Class.forName("me.cortex.voxy.commonImpl.VoxyCommon", true, loader);
+            Object instance = common.getMethod("getInstance").invoke(null);
+            if (instance == null) {
+                return;
+            }
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.levelRenderer != null) {
+                Class<?> iface = Class.forName("me.cortex.voxy.client.core.IGetVoxyRenderSystem", true, loader);
+                // 0.2.15 起方法名加了 voxy$ 前缀，旧 1.0.0 没有；两种都试。
+                try {
+                    iface.getMethod("voxy$shutdownRenderer").invoke(mc.levelRenderer);
+                } catch (NoSuchMethodException legacyName) {
+                    iface.getMethod("shutdownRenderer").invoke(mc.levelRenderer);
+                }
+            }
+            common.getMethod("shutdownInstance").invoke(null);
+            common.getMethod("createInstance").invoke(null);
+            if (mc.levelRenderer != null) {
+                mc.levelRenderer.allChanged();
+            }
+            restoreMainRenderState();
+            LOG.info("Voxy 渲染器已重建");
+        } catch (Throwable t) {
+            LOG.warn("重建 Voxy 渲染器失败，尝试 /voxy reload", t);
+            try {
+                Minecraft mc = Minecraft.getInstance();
+                if (mc.player != null && mc.player.connection != null) {
+                    mc.player.connection.sendCommand("voxy reload");
+                }
+            } catch (Throwable fallback) {
+                LOG.warn("Voxy 命令回退也失败", fallback);
+            }
+        } finally {
+            voxyReloading.set(false);
+        }
+    }
+
+    /**
+     * 摄像头透视渲染会切换 framebuffer/viewport/深度状态；异常或 Iris 管线重建时可能
+     * 留下 scissor/color mask，让之后的 HUD（小地图等）整块变白。每次画面渲染后统一复位。
+     */
+    public static void restoreAfterCameraFeed() {
+        try {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.getMainRenderTarget() != null) {
+                mc.getMainRenderTarget().bindWrite(true);
+            }
+            RenderSystem.disableScissor();
+            RenderSystem.colorMask(true, true, true, true);
+            RenderSystem.setShaderColor(1f, 1f, 1f, 1f);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static void restoreMainRenderState() {
+        restoreAfterCameraFeed();
     }
 
     public static boolean cameraFeedsEnabled() {
@@ -334,6 +447,18 @@ public final class EtherPerf {
                     message(mtsStatsAndReset());
                     return 1;
                 }))
+                .then(Commands.literal("voxyreload").executes(ctx -> {
+                    pendingVoxyReloadTicks = 1;
+                    message("voxy reload 已排队");
+                    return 1;
+                }))
+                .then(Commands.literal("voxyauto")
+                        .then(Commands.literal("on").executes(ctx -> setVoxyAutoReload(true)))
+                        .then(Commands.literal("off").executes(ctx -> setVoxyAutoReload(false)))
+                        .then(Commands.literal("status").executes(ctx -> {
+                            message("voxyauto = " + (reloadVoxyOnIrisReload ? "on" : "off"));
+                            return 1;
+                        })))
                 .then(Commands.literal("mtsmode")
                         .then(Commands.argument("mode", IntegerArgumentType.integer(0, 2))
                                 .executes(ctx -> setMtsMode(IntegerArgumentType.getInteger(ctx, "mode"))))
@@ -363,7 +488,8 @@ public final class EtherPerf {
                 + ", mtsdetail=" + mtsDetailDistanceBlocks
                 + ", mtsshadow=" + (mtsShadowPassEnabled ? "on" : "off")
                 + ", mtshybrid=" + mtsHybridCachedFloats
-                + ", xaeromap=" + xaeroMapInterval);
+                + ", xaeromap=" + xaeroMapInterval
+                + ", voxyauto=" + (reloadVoxyOnIrisReload ? "on" : "off"));
         return 1;
     }
 
@@ -374,6 +500,13 @@ public final class EtherPerf {
         }
         saveConfig();
         message("feedrender = " + (enabled ? "on" : "off"));
+        return 1;
+    }
+
+    private static int setVoxyAutoReload(boolean enabled) {
+        reloadVoxyOnIrisReload = enabled;
+        saveConfig();
+        message("voxyauto = " + (enabled ? "on" : "off"));
         return 1;
     }
 
@@ -431,6 +564,17 @@ public final class EtherPerf {
         LOG.info(text);
     }
 
+    private static String readIrisState() {
+        Path path = FMLPaths.CONFIGDIR.get().resolve("iris.properties");
+        Properties props = new Properties();
+        try (InputStream in = Files.newInputStream(path)) {
+            props.load(in);
+        } catch (Throwable ignored) {
+            return null;
+        }
+        return props.getProperty("enableShaders", "?") + "|" + props.getProperty("shaderPack", "?");
+    }
+
     private static void loadConfig() {
         Properties props = new Properties();
         Path path = FMLPaths.CONFIGDIR.get().resolve(CONFIG_NAME);
@@ -472,6 +616,8 @@ public final class EtherPerf {
             } catch (NumberFormatException ignored) {
                 xaeroMapInterval = 4;
             }
+            reloadVoxyOnIrisReload = Boolean.parseBoolean(
+                    props.getProperty("reloadVoxyOnIrisReload", "false"));
         } catch (Throwable t) {
             LOG.warn("Could not read {}; using defaults", CONFIG_NAME, t);
         }
@@ -488,6 +634,7 @@ public final class EtherPerf {
         props.setProperty("mtsShadowPassEnabled", Boolean.toString(mtsShadowPassEnabled));
         props.setProperty("mtsHybridCachedFloats", Integer.toString(mtsHybridCachedFloats));
         props.setProperty("xaeroMapInterval", Integer.toString(xaeroMapInterval));
+        props.setProperty("reloadVoxyOnIrisReload", Boolean.toString(reloadVoxyOnIrisReload));
         Path path = FMLPaths.CONFIGDIR.get().resolve(CONFIG_NAME);
         try (OutputStream out = Files.newOutputStream(path)) {
             props.store(out, "etherperf: set cameraFeedsEnabled=false to skip Air Wars monitor feed rendering");
