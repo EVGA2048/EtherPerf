@@ -8,6 +8,7 @@
     "CameraFeedRenderMixin",
     "FlightCreativeTabOrderMixin",
     "McefChecksumSkipMixin",
+    "McefInitGuardMixin",
     "McefSettingsMixin",
     "SableForgetChunkGuardMixin",
     "SablePlotChunkDropFixMixin",
