@@ -25,6 +25,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Locale;
 import java.util.Properties;
 
 /**
@@ -47,6 +48,8 @@ public final class EtherPerf {
     private static final String CONFIG_NAME = "etherperf.properties";
 
     private static volatile boolean cameraFeedsEnabled = true;
+    /** 本局是否已经在渲染摄像头画面时崩溃过；崩溃过一次后停止请求，避免无限崩溃。 */
+    private static volatile boolean cameraFeedFaulted;
     /** MTS 车辆/部件的渲染距离（方块），0 = 不裁剪。 */
     private static volatile int mtsRenderDistanceBlocks = 192;
     /** MTS 实体 tick 距离（方块），0 = 不裁剪。远端车辆只会失去本地物理模拟，位置仍由服务端同步。 */
@@ -90,7 +93,21 @@ public final class EtherPerf {
     }
 
     public static boolean cameraFeedsEnabled() {
-        return cameraFeedsEnabled;
+        return cameraFeedsEnabled && !cameraFeedFaulted;
+    }
+
+    /**
+     * 摄像头画面会通过 Veil 透视管线再跑一遍世界；Sable 子维度 + Iris 光影下有时会抛
+     * {@code GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT}。这里捕获一次、关掉本局实时画面，
+     * 保留最后一帧，避免整个客户端被这个渲染异常带崩。
+     */
+    public static void onCameraFeedFailure(Throwable failure) {
+        if (cameraFeedFaulted) {
+            return;
+        }
+        cameraFeedFaulted = true;
+        LOG.warn("摄像头画面渲染失败，本局已自动关闭实时画面", failure);
+        message("摄像头画面渲染失败，已自动关闭实时画面（重启客户端恢复）");
     }
 
     public static int mtsRenderDistanceBlocks() {
@@ -146,6 +163,10 @@ public final class EtherPerf {
 
     /**
      * MCEF 启动时会无条件下载校验文件，镜像站抽风就会卡在 0%。本地 CEF 解压完整时无需联网。
+     *
+     * <p>必须按当前系统检查对应平台目录：模组包只带了 Windows 的 CEF，Linux 玩家如果沿用
+     * 旧的 windows_amd64 判断会被误认为“本地已完整”，跳过下载后又去加载不存在的
+     * {@code linux_amd64/libcef.so}，直接 UnsatisfiedLinkError 崩在启动阶段。
      */
     public static boolean mcefLibrariesPresent() {
         try {
@@ -153,9 +174,28 @@ public final class EtherPerf {
             if (root == null) {
                 return false;
             }
-            Path dir = Path.of(root, "windows_amd64");
-            return Files.isRegularFile(dir.resolve("libcef.dll"))
-                    && Files.isRegularFile(dir.resolve("jcef.dll"));
+            String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
+            String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
+            String platform;
+            String core;
+            String helper;
+            if (os.startsWith("windows")) {
+                platform = arch.equals("aarch64") ? "windows_arm64" : "windows_amd64";
+                core = "libcef.dll";
+                helper = "jcef.dll";
+            } else if (os.startsWith("linux")) {
+                platform = arch.equals("aarch64") ? "linux_arm64" : "linux_amd64";
+                core = "libcef.so";
+                helper = "jcef_helper";
+            } else if (os.startsWith("mac os x") || os.startsWith("macos")) {
+                platform = arch.equals("aarch64") ? "macos_arm64" : "macos_amd64";
+                core = "libcef.dylib";
+                helper = "jcef_helper";
+            } else {
+                return false;
+            }
+            Path dir = Path.of(root, platform);
+            return Files.isRegularFile(dir.resolve(core)) && Files.isRegularFile(dir.resolve(helper));
         } catch (Throwable ignored) {
             return false;
         }
@@ -329,6 +369,9 @@ public final class EtherPerf {
 
     private static int setCameraFeeds(boolean enabled) {
         cameraFeedsEnabled = enabled;
+        if (enabled) {
+            cameraFeedFaulted = false;
+        }
         saveConfig();
         message("feedrender = " + (enabled ? "on" : "off"));
         return 1;

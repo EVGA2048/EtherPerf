@@ -3,7 +3,7 @@ plugins {
     id 'net.neoforged.moddev' version '2.0.107'
 }
 
-version = '1.9.9'
+version = '1.9.10'
 group = 'com.etherstories'
 
 base {
@@ -26,4 +26,6 @@ dependencies {
     compileOnly files('libs/Immersive Vehicles-1.21.1-24.0.0-optfix2.jar')
     compileOnly files('libs/sable.jar')
     compileOnly files('libs/sable-companion.jar')
+    compileOnly files('libs/create_the_air_wars-5.00-iconfix2.jar')
+    compileOnly files('libs/veil-neoforge-1.21.1-4.5.2.jar')
 }

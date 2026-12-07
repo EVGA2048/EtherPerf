@@ -20,6 +20,10 @@ ES2 客户端性能修补合集。针对 Arclight 1.21.1 整合包里实际出�
 | MCEF | 本地 CEF 库完整时跳过启动时的 checksum 联网，避免卡 `Downloading Checksum 0%` |
 | GL 调试 | 关闭 OpenGL debug 回调与 Voxy 日志刷屏 |
 | 下车速度 | MTS 下车时清零继承速度，避免高速载具把玩家肘飞 |
+| 摄像头容错 | 摄像头画面渲染抛异常时自动关闭本局实时画面，避免客户端崩溃 |
+| Sable 区块卸载 | 忽略已移除子维度 plot 的 ForgetLevelChunk，避免重生时被踢出 |
+| 创造标签页 | 阻止 Flight Control 把标签页插到 Redstone Blocks 前，保持原版分页 |
+| MCEF 多平台 | 按当前系统检查 CEF 平台目录，Linux 首次启动会自动下载对应库 |
 
 ## 命令
 
