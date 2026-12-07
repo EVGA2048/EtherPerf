@@ -9,6 +9,7 @@
     "FlightCreativeTabOrderMixin",
     "McefChecksumSkipMixin",
     "McefSettingsMixin",
+    "SableForgetChunkGuardMixin",
     "SablePlotChunkDropFixMixin",
     "MtsRenderCullMixin",
     "MtsHybridRenderModeMixin",
