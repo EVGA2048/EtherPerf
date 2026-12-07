@@ -1,6 +1,7 @@
 package com.etherstories.etherperf.mixin;
 
 import net.minecraft.network.chat.Component;
+import net.minecraft.network.chat.contents.TranslatableContents;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.world.item.CreativeModeTab;
 import org.spongepowered.asm.mixin.Mixin;
@@ -23,7 +24,9 @@ public abstract class FlightCreativeTabOrderMixin {
     @Inject(method = "withTabsBefore", at = @At("HEAD"), cancellable = true, require = 0)
     private void etherperf$keepFlightTabAtEnd(ResourceKey<CreativeModeTab>[] tabs,
                                               CallbackInfoReturnable<CreativeModeTab.Builder> cir) {
-        if (displayName != null && "itemGroup.create_flight_control.main".equals(displayName.getString())) {
+        if (displayName != null
+                && displayName.getContents() instanceof TranslatableContents contents
+                && "itemGroup.create_flight_control.main".equals(contents.getKey())) {
             cir.setReturnValue((CreativeModeTab.Builder) (Object) this);
         }
     }
