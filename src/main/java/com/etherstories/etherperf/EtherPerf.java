@@ -176,26 +176,26 @@ public final class EtherPerf {
             }
             String os = System.getProperty("os.name", "").toLowerCase(Locale.ROOT);
             String arch = System.getProperty("os.arch", "").toLowerCase(Locale.ROOT);
-            String platform;
-            String core;
-            String helper;
             if (os.startsWith("windows")) {
-                platform = arch.equals("aarch64") ? "windows_arm64" : "windows_amd64";
-                core = "libcef.dll";
-                helper = "jcef.dll";
-            } else if (os.startsWith("linux")) {
-                platform = arch.equals("aarch64") ? "linux_arm64" : "linux_amd64";
-                core = "libcef.so";
-                helper = "jcef_helper";
-            } else if (os.startsWith("mac os x") || os.startsWith("macos")) {
-                platform = arch.equals("aarch64") ? "macos_arm64" : "macos_amd64";
-                core = "libcef.dylib";
-                helper = "jcef_helper";
-            } else {
-                return false;
+                String platform = arch.equals("aarch64") ? "windows_arm64" : "windows_amd64";
+                Path dir = Path.of(root, platform);
+                return Files.isRegularFile(dir.resolve("libcef.dll"))
+                        && Files.isRegularFile(dir.resolve("jcef.dll"));
             }
-            Path dir = Path.of(root, platform);
-            return Files.isRegularFile(dir.resolve(core)) && Files.isRegularFile(dir.resolve(helper));
+            if (os.startsWith("linux")) {
+                String platform = arch.equals("aarch64") ? "linux_arm64" : "linux_amd64";
+                Path dir = Path.of(root, platform);
+                return Files.isRegularFile(dir.resolve("libcef.so"))
+                        && Files.isRegularFile(dir.resolve("jcef_helper"));
+            }
+            if (os.startsWith("mac os x") || os.startsWith("macos")) {
+                String platform = arch.equals("aarch64") ? "macos_arm64" : "macos_amd64";
+                Path app = Path.of(root, platform, "jcef_app.app", "Contents");
+                return Files.isRegularFile(app.resolve("Java").resolve("libjcef.dylib"))
+                        && Files.isDirectory(app.resolve("Frameworks")
+                        .resolve("Chromium Embedded Framework.framework"));
+            }
+            return false;
         } catch (Throwable ignored) {
             return false;
         }
